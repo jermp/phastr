@@ -492,7 +492,7 @@ struct parts_cache {
 };
 
 /* The state of a sweep over a range of buckets. */
-template <typename Source, typename SeedType>
+template <typename Source, typename SeedType, typename Occ = shared_used_slots>
 struct sweep {
     Source const* sigs;
     geometry const* g;
@@ -509,7 +509,7 @@ struct sweep {
     uint64_t first_slot;
     /* The set of used slots of the level, to which the slots that are no
        longer reachable are added. */
-    shared_used_slots* occupied;
+    Occ* occupied;
     /* A buffer for the words of the set of used slots of the level
        corresponding to a column. */
     std::vector<uint64_t> column;
@@ -529,7 +529,7 @@ struct sweep {
     std::vector<uint32_t> back;
 
     sweep(Source const& source, geometry const& geom, std::array<int64_t, 7> const& w, uint64_t lo_,
-          uint64_t hi_, SeedType* seeds_, shared_used_slots& occ)
+          uint64_t hi_, SeedType* seeds_, Occ& occ)
         : sigs(&source), g(&geom), weights(&w), lo(lo_), hi(hi_), seeds(seeds_), occupied(&occ) {
         rg = rings::make(geom);
         const size_t free_words = rg.layouts * ceil_div<size_t>(rg.len, 64);
@@ -949,9 +949,9 @@ struct default_rings_view {
     }
 };
 
-template <typename Source, typename SeedType>
+template <typename Source, typename SeedType, typename Occ>
 template <typename R>
-bool sweep<Source, SeedType>::sweep_range(R const& rings_, bool allow_bump) {
+bool sweep<Source, SeedType, Occ>::sweep_range(R const& rings_, bool allow_bump) {
     window win(*weights);
     parts_cache<Source> parts(*sigs, lo, hi);
     const uint64_t column_slots = uint64_t(64) << rings_.log2_stride();
@@ -995,8 +995,8 @@ bool sweep<Source, SeedType>::sweep_range(R const& rings_, bool allow_bump) {
     return true;
 }
 
-template <typename Source, typename SeedType>
-bool sweep<Source, SeedType>::run(bool allow_bump) {
+template <typename Source, typename SeedType, typename Occ>
+bool sweep<Source, SeedType, Occ>::run(bool allow_bump) {
     if (rg.is_default()) return sweep_range(default_rings_view(rg), allow_bump);
     return sweep_range(dynamic_rings_view(rg), allow_bump);
 }
