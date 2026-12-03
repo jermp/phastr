@@ -141,6 +141,65 @@ static void test_configurations() {
     }
 }
 
+static void test_budget_and_order() {
+    std::cout << "test_streaming budget and order" << std::endl;
+    auto keys = distinct_keys(300000, 5);
+    phastr::build_configuration config;
+    config.tmp_dir = ".";
+    config.sweep_chunks = 8;
+    const std::string path = "tmp_test_budget.bin";
+    phastr::build_to_file(keys.begin(), keys.size(), config, path);
+    phastr::function<> f;
+    essentials::load(f, path.c_str());
+
+    std::vector<uint64_t> sorted = keys;
+    {
+        phastr::sequential_mapper<> m;
+        m.open(path);
+        std::sort(sorted.begin(), sorted.end(), [&](uint64_t a, uint64_t b) {
+            return m.signature(a) < m.signature(b);
+        });
+        m.close();
+    }
+
+    /* 1. a generous budget: values identical, residency within budget */
+    {
+        phastr::sequential_mapper<> m;
+        const uint64_t budget = 1 << 20; /* 1 MiB */
+        m.open_with_budget(path, budget);
+        CHECK(m.resident_bytes() <= budget);
+        bool ok = true;
+        for (auto key : sorted) {
+            if (m.next(key) != f(key)) ok = false;
+        }
+        CHECK(ok);
+        m.close();
+    }
+    /* 2. a budget below the resident tail: must throw */
+    {
+        phastr::sequential_mapper<> m;
+        bool threw = false;
+        try {
+            m.open_with_budget(path, 16);
+        } catch (std::runtime_error const&) { threw = true; }
+        CHECK(threw);
+    }
+    /* 3. keys out of signature order: must throw once the window has
+       advanced past their bucket (use a tiny window to force it) */
+    {
+        phastr::sequential_mapper<> m;
+        m.open(path, 64);
+        bool threw = false;
+        try {
+            m.next(sorted.back());
+            m.next(sorted.front());
+        } catch (std::runtime_error const&) { threw = true; }
+        CHECK(threw);
+        m.close();
+    }
+    std::remove(path.c_str());
+}
+
 static void test_larger() {
     std::cout << "test_streaming larger (2M keys)" << std::endl;
     phastr::build_configuration config;
@@ -158,6 +217,7 @@ int main() {
     test_sizes();
     test_chunks_and_threads();
     test_configurations();
+    test_budget_and_order();
     test_larger();
     if (failed != 0) {
         std::cerr << failed << " CHECKS FAILED" << std::endl;

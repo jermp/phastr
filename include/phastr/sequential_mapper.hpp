@@ -78,6 +78,40 @@ struct sequential_mapper {
         refill(0);
     }
 
+    /* Opens a serialized function keeping total resident memory within
+       `budget_bytes`: the levels after the first one must be resident
+       (their total size shrinks geometrically: a few percent of the
+       file), and the rest of the budget goes to the seeds window.
+       Throws if the budget cannot accommodate the resident part plus a
+       minimal window. The same budget used for a memory-bounded
+       construction always suffices here, since the construction holds
+       the same levels resident while building them. */
+    void open_with_budget(std::string const& path, uint64_t budget_bytes) {
+        open(path, 64); /* minimal window; measures the resident part */
+        const uint64_t tail = resident_bytes() - m_window.size();
+        constexpr uint64_t min_window = 4096;
+        if (budget_bytes < tail + min_window) {
+            close();
+            throw std::runtime_error(
+                "phastr: sequential_mapper budget too small: it must cover the function's "
+                "levels after the first one (" +
+                std::to_string(tail) + " bytes here) plus a minimal window");
+        }
+        const uint64_t window = std::min<uint64_t>(budget_bytes - tail, m_num_seeds0 + 1);
+        m_window.assign(std::max<uint64_t>(window, min_window), 0);
+        m_window_begin = 0;
+        m_window_size = 0;
+        m_in.clear();
+        refill(0);
+    }
+
+    /* The resident memory of the mapper: the loaded header and levels
+       after the first one, plus the seeds window. */
+    uint64_t resident_bytes() const {
+        return sizeof(*this) + m_params.size() * sizeof(level_params) + m_seeds.num_bits() / 8 +
+               m_remap.num_bytes() + m_window.size();
+    }
+
     void close() {
         if (m_in.is_open()) m_in.close();
         m_window.clear();
@@ -139,6 +173,10 @@ private:
     uint64_t m_window_size = 0;
 
     inline uint64_t seed0(uint64_t b) {
+        if (b < m_window_begin) {
+            throw std::runtime_error(
+                "phastr: sequential_mapper keys must be sorted by signature");
+        }
         if (b >= m_window_begin + m_window_size) refill(b);
         assert(b >= m_window_begin && b < m_window_begin + m_window_size);
         return m_window[b - m_window_begin];
