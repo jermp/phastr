@@ -374,6 +374,103 @@ static void sweep_level0_streaming(Source const& sigs, geometry const& g,
     flush_to(nb);
 }
 
+/*
+    The budget accounting of build_to_file: conservative upper bounds, in
+    bytes, on every resident component that grows with the input. The
+    bounds are what turns the budget into a contract: build_to_file
+    checks them -- upfront with an estimate of the bumped keys, and
+    again, exactly, once the first level is swept -- and refuses rather
+    than exceed the budget.
+
+    The input-sized residents and their bounds (block = the number of
+    records of a writer block, derived from the budget; P = 2^14
+    first-level partitions; sizes include a 2x slack for vector growth):
+
+    - block-reference tables of the on-disk record store, alive together
+      with the writer buffers: one 16-byte entry per flushed block,
+      <= 32 * (n / block + 2 * P) bytes (blocks only grow, so the count
+      with the initial block size is an upper bound);
+    - the parts window of the sweep: the records of a few consecutive
+      store partitions, <= 4 * 16 * (n / P) bytes;
+    - the levels after the first one, built in memory on the k keys
+      bumped from the first level: seeds, occupancy, their own store
+      tables, and the remapping Elias-Fano; bounded by bytes_for_tail(k)
+      below, with the geometric sum of the later levels folded into a
+      1.5x factor.
+*/
+struct budget_plan {
+    uint64_t M = 0;              /* the budget, in bytes */
+    uint64_t fixed_slack = 192 << 20; /* allocator slack, code, windows */
+    uint64_t block_records = 0;
+    uint64_t buffers_bytes = 0;  /* writer buffers at their maximum */
+
+    static budget_plan make(build_configuration const& config) {
+        budget_plan b;
+        b.M = config.ram_budget_bytes();
+        const uint64_t partitions = uint64_t(1) << MAX_LOG2_PARTITIONS;
+        b.block_records = (b.M / 4) / (partitions * sizeof(record));
+        b.buffers_bytes = 2 * b.block_records * partitions * sizeof(record); /* M/2 */
+        return b;
+    }
+
+    uint64_t bytes_for_refs_and_parts(uint64_t n) const {
+        const uint64_t partitions = uint64_t(1) << MAX_LOG2_PARTITIONS;
+        const uint64_t refs = 32 * (n / std::max<uint64_t>(block_records, 1) + 2 * partitions);
+        const uint64_t parts = 4 * sizeof(record) * (n / partitions + 1);
+        return refs + parts;
+    }
+
+    static uint64_t bytes_for_tail(uint64_t bumped, uint64_t n) {
+        if (bumped == 0) return 0;
+        /* level 1 on k = bumped keys: 2-byte seeds (k / bucket_size with
+           bucket_size >= 1), occupancy bitmap (k bits of slots, stored as
+           words), its store tables, and the collect buffers; remapping:
+           ~1.4 k values, EF at (3 + log2(n / values)) bits each. The 3/2
+           factor folds in the geometrically smaller later levels. */
+        const uint64_t level1 = 2 * bumped + bumped / 4 + 64 * (bumped / 4096 + 2);
+        const uint64_t values = bumped + bumped / 2;
+        uint64_t bits_per_value = 3;
+        while ((values << bits_per_value) < n) bits_per_value += 1; /* ~3 + log2(n/values) */
+        const uint64_t remap = (values * bits_per_value) / 8 + 1024;
+        return (3 * (level1 + remap)) / 2;
+    }
+
+    /* Throws if phase A (records, sweep, collect: writer buffers +
+       reference tables + parts window) cannot fit the budget. */
+    void check_phase_a(uint64_t n) const {
+        const uint64_t need = buffers_bytes + bytes_for_refs_and_parts(n) + fixed_slack;
+        if (need > M) refuse(n, need);
+    }
+
+    /* Throws if phase B (the levels after the first one) cannot fit;
+       `bumped` is exact after the first level, an estimate before. */
+    void check_phase_b(uint64_t bumped, uint64_t n) const {
+        const uint64_t need = bytes_for_tail(bumped, n) + fixed_slack;
+        if (need > M) refuse(n, need);
+    }
+
+    [[noreturn]] void refuse(uint64_t n, uint64_t needed) const {
+        /* the smallest sufficient budget, by doubling (block sizes grow
+           with the budget, so the requirement shrinks as g grows) */
+        double g = static_cast<double>(M) / static_cast<double>(uint64_t(1) << 30);
+        for (int i = 0; i != 20; ++i) {
+            g *= 2;
+            build_configuration c;
+            c.ram_gib = g;
+            budget_plan larger = make(c);
+            const uint64_t na = larger.buffers_bytes +
+                                larger.bytes_for_refs_and_parts(n) + larger.fixed_slack;
+            const uint64_t nb =
+                bytes_for_tail(n / 50 + 1, n) + larger.fixed_slack; /* conservative bumped */
+            if (na <= larger.M && nb <= larger.M) break;
+        }
+        throw std::runtime_error(
+            "phastr: the memory budget (ram_gib) is too small for this input: " +
+            std::to_string(needed >> 20) + " MiB needed against " + std::to_string(M >> 20) +
+            " MiB; use ram_gib >= " + std::to_string(g));
+    }
+};
+
 }  // namespace detail
 
 /*
@@ -410,10 +507,15 @@ static void build_to_file(Iterator keys, uint64_t n, build_configuration const& 
        the largest resident: M/4 of blocks across the partitions, allowed
        to grow (fewer, larger blocks as the input grows) up to M/2. At
        the one-GiB floor these are exactly the writer's default sizes. */
-    const uint64_t M = config.ram_budget_bytes();
-    const size_t block_records = static_cast<size_t>(
-        (M / 4) / ((uint64_t(1) << MAX_LOG2_PARTITIONS) * sizeof(record)));
+    const detail::budget_plan plan = detail::budget_plan::make(config);
+    const size_t block_records = static_cast<size_t>(plan.block_records);
     const size_t max_block_records = 2 * block_records;
+    /* The budget is a contract: refuse upfront if the input-sized
+       bookkeeping cannot fit (phase B is re-checked exactly once the
+       number of bumped keys is known; the estimate here uses a
+       bumped fraction of 2%, about twice the typical one). */
+    plan.check_phase_a(n);
+    plan.check_phase_b(n / 50 + 1, n);
 
     const uint64_t tmp_id =
         static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
@@ -468,6 +570,9 @@ static void build_to_file(Iterator keys, uint64_t n, build_configuration const& 
             num_holes = n - num_used;
             assert(num_holes == used.num_holes());
             detail::log_level(config, 0, n, num_holes);
+            /* the exact re-check of phase B, now that the number of
+               bumped keys is known */
+            plan.check_phase_b(num_holes, n);
         }
         seeds0_file.finalize();
 

@@ -169,6 +169,26 @@ static void test_budget_invariance() {
     }
 }
 
+static void test_budget_contract() {
+    /* The budget is a contract: an input whose bookkeeping cannot fit
+       the budget is refused upfront, before any work, with the minimal
+       sufficient budget in the message. */
+    std::cout << "test_streaming budget contract" << std::endl;
+    std::vector<uint64_t> dummy = {1, 2, 3};
+    phastr::build_configuration config;
+    config.tmp_dir = ".";
+    bool threw = false;
+    std::string message;
+    try {
+        phastr::build_to_file(dummy.begin(), uint64_t(1) << 40, config, "tmp_never_written.bin");
+    } catch (std::runtime_error const& e) {
+        threw = true;
+        message = e.what();
+    }
+    CHECK(threw);
+    CHECK(message.find("ram_gib") != std::string::npos);
+}
+
 static void test_budget_and_order() {
     std::cout << "test_streaming budget and order" << std::endl;
     auto keys = distinct_keys(300000, 5);
@@ -246,6 +266,7 @@ int main() {
     test_chunks_and_threads();
     test_configurations();
     test_budget_invariance();
+    test_budget_contract();
     test_budget_and_order();
     test_larger();
     if (failed != 0) {
