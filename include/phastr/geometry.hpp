@@ -63,6 +63,12 @@ struct build_configuration {
     /* The directory of the temporary files of the external-memory
        construction. */
     std::string tmp_dir = "";
+    /* The memory budget of the memory-bounded construction
+       (build_to_file), in GiB: the build keeps its resident memory
+       within max(1, ram_gib) GiB, i.e., at least one GiB -- a floor
+       that spares every component a pathological minimum. Ignored by
+       the in-memory build methods. */
+    double ram_gib = 1.0;
     /* Custom priority weights (used if use_weights is true). */
     bool use_weights = false;
     std::array<int64_t, 7> weights = {};
@@ -70,6 +76,11 @@ struct build_configuration {
 
     std::array<int64_t, 7> priority_weights() const {
         return use_weights ? weights : default_weights(seed_bits);
+    }
+
+    uint64_t ram_budget_bytes() const {
+        return static_cast<uint64_t>(std::max(1.0, ram_gib) *
+                                     static_cast<double>(uint64_t(1) << 30));
     }
 
     uint64_t max_sweep_chunks() const {

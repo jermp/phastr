@@ -58,14 +58,13 @@ struct key_generator {
 
 int main(int argc, char** argv) {
     const uint64_t n = argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 10'000'000;
+    const double gib = argc > 2 ? std::strtod(argv[2], nullptr) : 1.0;
 
     phastr::build_configuration config;
     config.tmp_dir = ".";
     config.verbose = true;
-    /* A large value: the number of chunks is clamped so that each chunk
-       keeps at least 4096 buckets (and 64 gaps), so this makes the
-       per-chunk state as small as the geometry allows. */
-    config.sweep_chunks = uint64_t(1) << 20;
+    config.ram_gib = gib; /* budget M = max(1, gib) GiB */
+    std::cout << "memory budget: " << (config.ram_budget_bytes() >> 20) << " MiB" << std::endl;
 
     const std::string path = "example_function.bin";
     std::cout << "building on " << n << " keys (streamed from a generator; no key vector)..."

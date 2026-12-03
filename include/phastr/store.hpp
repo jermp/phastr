@@ -316,15 +316,24 @@ struct store_buffers {
        of records this writer is expected to push (by default, the expected
        records of the store divided by the number of writers), used to
        reserve the in-memory runs so that they do not grow. */
-    explicit store_buffers(store_writer& w, uint64_t expected_records = uint64_t(-1))
+    /* `block_records` and `max_block_records`, when nonzero, override the
+       default (and maximum) number of records of a block: the memory of
+       the buffers of a writer is partitions * block * sizeof(record), so
+       a caller with a memory budget sizes the blocks from it. Block sizes
+       only batch I/O: the store built, and a fortiori the function, do
+       not depend on them. */
+    explicit store_buffers(store_writer& w, uint64_t expected_records = uint64_t(-1),
+                           size_t block_records = 0, size_t max_block_records = 0)
         : writer(&w), on_disk(w.st.on_disk), sig(w.st.sig), log2_partitions(w.st.log2_partitions) {
         const size_t np = w.st.num_partitions();
         if (expected_records == uint64_t(-1)) expected_records = w.expected / w.num_writers;
         if (on_disk) {
             /* With several writers, the blocks of each are smaller, so that
                the total memory of the buffers stays that of one writer. */
-            block = std::max<size_t>(BLOCK / w.num_writers, MIN_BLOCK);
-            max_block = std::max<size_t>(MAX_BLOCK / w.num_writers, MIN_BLOCK);
+            const size_t b = block_records != 0 ? block_records : BLOCK;
+            const size_t mb = max_block_records != 0 ? max_block_records : MAX_BLOCK;
+            block = std::max<size_t>(b / w.num_writers, MIN_BLOCK);
+            max_block = std::max<size_t>(std::max(mb, b) / w.num_writers, MIN_BLOCK);
             block_storage.assign(np * block, record{});
             lens.assign(np, 0);
         } else {

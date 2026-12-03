@@ -15,12 +15,20 @@
     sweep chunks included) and saving it with essentials::save, so it
     can be loaded or memory-mapped as usual.
 
-    What stays resident is independent of n: the sweep state of a few
-    consecutive chunks (chunk sizes are bounded; pass a large
-    `config.sweep_chunks` so that the number of chunks scales with the
-    input and the chunk size does not), the streaming windows, and the
-    levels after the first one, whose total size shrinks geometrically
-    (their keys are the ~2% bumped from the first level).
+    The resident memory is governed by `config.ram_gib`: the budget is
+    M = max(1, ram_gib) GiB (a one-GiB floor spares every component a
+    pathological minimum), and the record-writer buffers -- the largest
+    resident -- are sized from it. When `config.sweep_chunks` is zero
+    (the default), the level is swept in the maximum number of chunks,
+    so that the per-chunk state sits at its geometry floor and the
+    structure built is deterministic in the input -- in particular, it
+    does NOT depend on the budget: the same keys and configuration give
+    byte-identical files under any ram_gib. What remains resident
+    besides the budgeted buffers is the sweep state of a few consecutive
+    chunks, the streaming windows, and the levels after the first one,
+    whose total size shrinks geometrically (their keys are the ~1%
+    bumped from the first level): ~0.03 bytes per key, so the one-GiB
+    floor covers inputs up to the order of 10^10 keys.
 
     The first level is swept one chunk at a time, in chunk order, with
     the gap between two consecutive chunks swept as soon as both are
@@ -386,11 +394,26 @@ static void build_to_file(Iterator keys, uint64_t n, build_configuration const& 
                   "phastr: build_to_file currently supports the default byte_seeds storage");
     build_configuration config = config_in;
     config.external_memory = true;
+    /* The maximum number of chunks: the geometry clamps it so that every
+       chunk keeps at least 4096 buckets (and 64 gaps), so this pins the
+       per-chunk state at its floor and makes the structure independent
+       of the budget. An explicitly set value is honored (the structure
+       depends on it). */
+    if (config.sweep_chunks == 0) config.sweep_chunks = uint64_t(1) << 30;
     config.check();
     if (config.seed_bits > 8) {
         throw std::runtime_error("phastr: build_to_file requires seed_bits <= 8 (byte seeds)");
     }
     using SeedType = uint8_t;
+
+    /* The budget M = max(1, ram_gib) GiB. The record-writer buffers are
+       the largest resident: M/4 of blocks across the partitions, allowed
+       to grow (fewer, larger blocks as the input grows) up to M/2. At
+       the one-GiB floor these are exactly the writer's default sizes. */
+    const uint64_t M = config.ram_budget_bytes();
+    const size_t block_records = static_cast<size_t>(
+        (M / 4) / ((uint64_t(1) << MAX_LOG2_PARTITIONS) * sizeof(record)));
+    const size_t max_block_records = 2 * block_records;
 
     const uint64_t tmp_id =
         static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
@@ -405,7 +428,7 @@ static void build_to_file(Iterator keys, uint64_t n, build_configuration const& 
     /* ---- records of the keys, in temporary files (as in build) ---- */
     store_writer writer(sig_fn::level0(), MAX_LOG2_PARTITIONS, true, config.tmp_dir, n, 1);
     {
-        store_buffers buffers(writer, n);
+        store_buffers buffers(writer, n, block_records, max_block_records);
         Iterator it = keys;
         for (uint64_t i = 0; i != n; ++i, ++it) {
             record r;
@@ -496,7 +519,8 @@ static void build_to_file(Iterator keys, uint64_t n, build_configuration const& 
             } else {
                 store_writer bumped_writer(sig_fn::salted(salt1), log2_partitions_for(num_holes),
                                            true, config.tmp_dir, 0, 1);
-                store_buffers buffers(bumped_writer);
+                store_buffers buffers(bumped_writer, uint64_t(-1), block_records,
+                                      max_block_records);
                 for (size_t p = 0; p != st.num_partitions(); ++p) {
                     st.for_each(p, buf, [&](record const& r) {
                         const uint64_t b = geom0.bucket(r.h);

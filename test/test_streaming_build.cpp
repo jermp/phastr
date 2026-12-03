@@ -47,7 +47,12 @@ static std::vector<uint64_t> distinct_keys(size_t n, unsigned seed = 42) {
 static std::string reference_bytes(std::vector<uint64_t> const& keys,
                                    phastr::build_configuration const& config) {
     phastr::function<> f;
-    f.build_in_external_memory(keys.begin(), keys.size(), config);
+    /* build_to_file defaults sweep_chunks to the maximum when it is
+       zero; the reference build must see the same value, since the
+       structure depends on it. */
+    phastr::build_configuration ref = config;
+    if (ref.sweep_chunks == 0) ref.sweep_chunks = uint64_t(1) << 30;
+    f.build_in_external_memory(keys.begin(), keys.size(), ref);
     const std::string path = "tmp_test_streaming_ref.bin";
     essentials::save(f, path.c_str());
     std::string bytes = read_file(path);
@@ -141,6 +146,29 @@ static void test_configurations() {
     }
 }
 
+static void test_budget_invariance() {
+    /* The budget sizes I/O buffers only: the file written must be
+       byte-identical under every budget (including one below the floor,
+       which clamps to 1 GiB). */
+    std::cout << "test_streaming budget invariance" << std::endl;
+    auto keys = distinct_keys(200000, 13);
+    std::string reference;
+    for (double gib : {0.1, 1.0, 4.0}) {
+        phastr::build_configuration config;
+        config.tmp_dir = ".";
+        config.ram_gib = gib;
+        const std::string path = "tmp_test_budget_inv.bin";
+        phastr::build_to_file(keys.begin(), keys.size(), config, path);
+        std::string bytes = read_file(path);
+        std::remove(path.c_str());
+        if (reference.empty()) {
+            reference = std::move(bytes);
+        } else {
+            CHECK(bytes == reference);
+        }
+    }
+}
+
 static void test_budget_and_order() {
     std::cout << "test_streaming budget and order" << std::endl;
     auto keys = distinct_keys(300000, 5);
@@ -217,6 +245,7 @@ int main() {
     test_sizes();
     test_chunks_and_threads();
     test_configurations();
+    test_budget_invariance();
     test_budget_and_order();
     test_larger();
     if (failed != 0) {
